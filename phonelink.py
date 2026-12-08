@@ -105,6 +105,7 @@ QPushButton#red {{ background: {C['red']}; color: white; font-weight: 600; }}
 QPushButton#red:hover {{ background: {C['red_h']}; }}
 QPushButton#accent {{ background: {C['accent']}; color: white; font-weight: 600; }}
 QPushButton#accent:disabled {{ background: {C['surface2']}; color: {C['muted']}; }}
+QPushButton#accent[busy="true"]:disabled {{ background: {C['accent']}; color: white; }}
 QPushButton#round {{ border-radius: 28px; min-width: 56px; min-height: 56px; max-width: 56px; max-height: 56px; padding: 0; }}
 QPushButton#ghost {{ background: transparent; color: {C['muted']}; }}
 QPushButton#ghost:hover {{ color: {C['text']}; background: {C['surface2']}; }}
@@ -1034,7 +1035,15 @@ class MainWindow(QWidget):
         else:
             self.pill.setText("● Brak telefonu (BT)")
             self.pill.setStyleSheet(f"color: {C['red_h']};")
+        busy = getattr(self.app, "connecting", False)
         self.btn_connect.setVisible(not tel.ags)
+        self.btn_connect.setEnabled(not busy)
+        self.btn_connect.setProperty("busy", "true" if busy else "false")
+        self.btn_connect.style().unpolish(self.btn_connect)
+        self.btn_connect.style().polish(self.btn_connect)
+        if busy and not tel.ags:
+            self.pill.setText("● " + (self.app.connect_step or "Łączenie…"))
+            self.pill.setStyleSheet(f"color: {C['accent']};")
 
     def open_page(self, page=0, number=""):
         if page == 2:
@@ -1951,6 +1960,12 @@ class App:
         except Exception:
             self.state = {}
         self._pair = None
+        self.connecting = False
+        self.connect_step = ""
+        self._spin_angle = 0
+        self._spin = QTimer()
+        self._spin.setInterval(80)
+        self._spin.timeout.connect(self._spin_tick)
         self.sms = SmsStore(self)
         self.reload_contacts()
 
@@ -2046,34 +2061,72 @@ class App:
         except OSError:
             pass
 
+    def spin_icon(self, color="#ffffff"):
+        pm = QPixmap(32, 32)
+        pm.fill(Qt.transparent)
+        p = QPainter(pm)
+        p.setRenderHint(QPainter.Antialiasing)
+        pen = QPen(QColor(color), 4)
+        pen.setCapStyle(Qt.RoundCap)
+        p.setPen(pen)
+        p.drawArc(QRect(4, 4, 24, 24), int(-self._spin_angle * 16), 270 * 16)
+        p.end()
+        return QIcon(pm)
+
+    def _spin_tick(self):
+        self._spin_angle = (self._spin_angle + 30) % 360
+        self.main.btn_connect.setIcon(self.spin_icon())
+
+    def set_connecting(self, on, step=""):
+        self.connecting = on
+        self.connect_step = step
+        if on:
+            if not self._spin.isActive():
+                self._spin.start()
+            self.main.btn_connect.setText("")
+        else:
+            self._spin.stop()
+            self.main.btn_connect.setIcon(QIcon())
+            self.main.btn_connect.setText("Połącz")
+        self.on_changed()
+
     def connect_phone(self):
+        if self.connecting:
+            return
+
         async def go():
+            self.set_connecting(True, "Łączenie z telefonem…")
             try:
-                if await self.phone_bt_on():
-                    self.notify("PhoneLink", "Włączam Bluetooth w telefonie…")
-                    await asyncio.sleep(3)
-            except Exception:
-                pass
-            name, err = None, None
-            for _ in range(3):
                 try:
-                    name = await self.tel.connect_phone(self.state.get("last_address", ""))
-                    break
-                except Exception as e:  # noqa: BLE001
-                    err = e
-                    await asyncio.sleep(3)
-            if name is None:
-                self.notify("Nie udało się połączyć", str(err), error=True)
-                return
-            self.notify("PhoneLink", f"Łączenie z {name}…")
-            for _ in range(12):
-                await asyncio.sleep(1)
-                await self.tel.refresh()
-                if self.tel.ags:
+                    self.set_connecting(True, "Sprawdzam Bluetooth…")
+                    if await self.phone_bt_on():
+                        self.set_connecting(True, "Włączam Bluetooth…")
+                        await asyncio.sleep(3)
+                except Exception:
+                    pass
+                name, err = None, None
+                for i in range(3):
+                    self.set_connecting(True, "Łączenie…" + (f" (próba {i + 1})" if i else ""))
+                    try:
+                        name = await self.tel.connect_phone(self.state.get("last_address", ""))
+                        break
+                    except Exception as e:  # noqa: BLE001
+                        err = e
+                        await asyncio.sleep(3)
+                if name is None:
+                    self.notify("Nie udało się połączyć", str(err), error=True)
                     return
-            self.notify("Telefon nie odpowiada",
-                        "Sprawdź, czy Bluetooth w telefonie jest włączony i czy laptop ma zgodę na połączenia telefoniczne.",
-                        error=True)
+                self.set_connecting(True, f"Łączenie z {name[:10]}…")
+                for _ in range(12):
+                    await asyncio.sleep(1)
+                    await self.tel.refresh()
+                    if self.tel.ags:
+                        return
+                self.notify("Telefon nie odpowiada",
+                            "Sprawdź, czy Bluetooth w telefonie jest włączony i czy laptop ma zgodę na połączenia telefoniczne.",
+                            error=True)
+            finally:
+                self.set_connecting(False)
         asyncio.ensure_future(go())
 
     def phone_ip(self):
@@ -2185,7 +2238,9 @@ class App:
         m.clear()
         head = m.addAction(svg_icon("phone_dev", C["muted"]), self.status_text(long=True))
         head.setEnabled(False)
-        if not self.tel.ags:
+        if not self.tel.ags and self.connecting:
+            m.addAction(self.spin_icon(C["accent"]), self.connect_step or "Łączenie…").setEnabled(False)
+        elif not self.tel.ags:
             m.addAction(svg_icon("call", C["accent"]), "Połącz z telefonem", self.connect_phone)
         m.addSeparator()
         if self.tel.calls:
@@ -2284,6 +2339,8 @@ class App:
         self.main.update_status()
         n = len(self.tel.calls)
         tip = self.status_text(long=True)
+        if self.connecting and not self.tel.ags:
+            tip = self.connect_step or "Łączenie…"
         if n:
             tip = f"Rozmowa w toku ({n})\n" + tip
         if self.missed:
