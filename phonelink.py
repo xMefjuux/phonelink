@@ -47,6 +47,7 @@ DATA_DIR = Path.home() / ".local/share/phonelink"
 HISTORY_FILE = DATA_DIR / "history.json"
 TRANSPORT_IF = "org.pipewire.Telephony.AudioGatewayTransport1"
 KDC = "org.kde.kdeconnect"
+CONV_IF = "org.kde.kdeconnect.device.conversations"
 
 STATE_PL = {
     "incoming": "Połączenie przychodzące",
@@ -314,6 +315,7 @@ class Telephony(QObject):
     ended = Signal(dict)
     error = Signal(str)
     notif = Signal(str, list)
+    sms = Signal(str, list)
 
     def __init__(self):
         super().__init__()
@@ -337,6 +339,8 @@ class Telephony(QObject):
             f"type='signal',interface='org.freedesktop.DBus',member='NameOwnerChanged',arg0='{SERVICE}'",
             "type='signal',interface='org.freedesktop.Notifications',member='ActionInvoked'",
             "type='signal',interface='org.freedesktop.Notifications',member='NotificationClosed'",
+            "type='signal',interface='org.freedesktop.Notifications',member='NotificationReplied'",
+            f"type='signal',interface='{CONV_IF}'",
         ):
             await self.call("org.freedesktop.DBus", "/org/freedesktop/DBus",
                             "org.freedesktop.DBus", "AddMatch", "s", [rule])
@@ -358,6 +362,9 @@ class Telephony(QObject):
     def _on_message(self, msg):
         if msg.message_type == MessageType.SIGNAL and msg.interface == "org.freedesktop.Notifications":
             self.notif.emit(msg.member, list(msg.body))
+            return None
+        if msg.message_type == MessageType.SIGNAL and msg.interface == CONV_IF:
+            self.sms.emit(msg.member, list(msg.body))
             return None
         if msg.message_type == MessageType.SIGNAL and (
             (msg.path or "").startswith(ROOT) or msg.member == "NameOwnerChanged"
@@ -667,7 +674,7 @@ class RowDelegate(QStyledItemDelegate):
         f = QFont(option.font)
         f.setBold(True)
         p.setFont(f)
-        p.setPen(QColor(C["red"] if flag == "missed" else C["text"]))
+        p.setPen(QColor(C["red"] if flag == "missed" else (C["accent"] if flag == "unread" else C["text"])))
         fm = QFontMetrics(f)
         p.drawText(QRect(text_left, r.top() + 10, text_w, fm.height()), Qt.AlignLeft | Qt.AlignVCenter,
                    fm.elidedText(name, Qt.ElideRight, text_w))
@@ -695,9 +702,11 @@ class RowDelegate(QStyledItemDelegate):
             name, num = index.data(ROLE_NAME) or "", index.data(ROLE_NUM) or ""
             if call_r.contains(pos):
                 self.callClicked.emit(num, name)
+                self._ate = True
                 return True
             if sms_r.contains(pos):
                 self.smsClicked.emit(num, name)
+                self._ate = True
                 return True
         return super().editorEvent(event, model, option, index)
 
@@ -724,7 +733,7 @@ class MainWindow(QWidget):
         self.setObjectName("root")
         self.setWindowTitle("PhoneLink")
         self.setWindowIcon(icon("call-start") if not icon("call-start").isNull() else svg_icon("call", C["green"]))
-        self.resize(440, 640)
+        self.resize(460, 680)
 
         root = QVBoxLayout(self)
         root.setContentsMargins(16, 14, 16, 14)
@@ -744,7 +753,7 @@ class MainWindow(QWidget):
         tabs.setSpacing(4)
         self.tab_group = QButtonGroup(self)
         self.stack = QStackedWidget()
-        for i, label in enumerate(("Kontakty", "Historia", "Klawiatura")):
+        for i, label in ((0, "Kontakty"), (3, "Wiadomości"), (1, "Historia"), (2, "Klawiatura")):
             b = QPushButton(label)
             b.setObjectName("tab")
             b.setCheckable(True)
@@ -847,6 +856,10 @@ class MainWindow(QWidget):
         lk.addStretch(1)
         self.stack.addWidget(pk)
 
+        # --- wiadomości
+        self.messages = MessagesPage(app)
+        self.stack.addWidget(self.messages)
+
         # delegaty
         self.delegate = RowDelegate(self)
         self.contacts_list.setItemDelegate(self.delegate)
@@ -876,6 +889,8 @@ class MainWindow(QWidget):
         elif i == 1:
             self.fill_history()
             self.app.clear_missed()
+        elif i == 3:
+            self.messages.activate()
         else:
             self.dialnum.setFocus()
 
@@ -885,6 +900,9 @@ class MainWindow(QWidget):
                 self.dialnum.insert(e.text())
                 return
         if e.key() == Qt.Key_Escape:
+            if self.stack.currentIndex() == 3 and self.messages.in_chat():
+                self.messages.back()
+                return
             self.hide()
             return
         super().keyPressEvent(e)
@@ -976,6 +994,443 @@ class MainWindow(QWidget):
         self.show()
         self.raise_()
         self.activateWindow()
+
+
+# ---------------------------------------------------------------- SMS: dane
+def parse_msg(v):
+    """Struktura KDE Connect (isa(s)xiixixa(xsss)) -> dict."""
+    val = v.value if isinstance(v, Variant) else v
+    return {
+        "event": val[0], "body": val[1] or "", "addresses": [a[0] for a in val[2]],
+        "date": int(val[3]), "type": int(val[4]), "read": int(val[5]), "thread": int(val[6]),
+        "uid": int(val[7]), "sub": int(val[8]), "attachments": [{"mime": a[1]} for a in val[9]],
+    }
+
+
+def msg_text(m):
+    body = m["body"].strip()
+    if not body and m["attachments"]:
+        mime = m["attachments"][0]["mime"]
+        return "📷 Zdjęcie" if mime.startswith("image/") else f"📎 Załącznik ({mime})"
+    return body
+
+
+def fmt_when(ms, short=True):
+    t = time.localtime(ms / 1000)
+    now = time.localtime()
+    if t[:3] == now[:3]:
+        return time.strftime("%H:%M", t)
+    if short:
+        return time.strftime("%d.%m", t) if t[0] == now[0] else time.strftime("%d.%m.%y", t)
+    return time.strftime("%d.%m.%Y %H:%M", t)
+
+
+class SmsStore(QObject):
+    changed = Signal()
+    thread_changed = Signal(int)
+    incoming = Signal(dict)
+
+    def __init__(self, app):
+        super().__init__()
+        self.app = app
+        self.path = ""
+        self.threads = {}   # thread -> ostatnia wiadomość
+        self.msgs = {}      # thread -> {uid: wiadomość}
+        self.seen = set()
+        self.started = int(time.time() * 1000)
+        self._requested = False
+        self._deb = QTimer()
+        self._deb.setSingleShot(True)
+        self._deb.setInterval(150)
+        self._deb.timeout.connect(self.changed.emit)
+
+    def set_device(self, path):
+        if path and path != self.path:
+            self.path = path
+            asyncio.ensure_future(self.load())
+
+    async def _call(self, member, sig="", body=None):
+        if not self.path:
+            raise RuntimeError("KDE Connect nie widzi telefonu")
+        return await self.app.tel.call(KDC, self.path, CONV_IF, member, sig, body)
+
+    async def load(self):
+        try:
+            res = (await self._call("activeConversations"))[0]
+        except Exception:
+            return
+        for v in res:
+            self._add(parse_msg(v), notify=False)
+        if not self._requested:
+            self._requested = True
+            try:
+                await self._call("requestAllConversationThreads")
+            except Exception:
+                pass
+        self.changed.emit()
+
+    def _add(self, m, notify=True):
+        t = m["thread"]
+        self.msgs.setdefault(t, {})[m["uid"]] = m
+        cur = self.threads.get(t)
+        if not cur or m["date"] >= cur["date"]:
+            self.threads[t] = m
+        key = (t, m["uid"])
+        if notify and key not in self.seen and m["type"] == 1 and m["date"] > self.started:
+            self.incoming.emit(m)
+        self.seen.add(key)
+
+    def on_signal(self, member, body):
+        if member in ("conversationCreated", "conversationUpdated") and body:
+            try:
+                m = parse_msg(body[0])
+            except Exception:
+                return
+            self._add(m)
+            self._deb.start()
+            self.thread_changed.emit(m["thread"])
+        elif member == "conversationRemoved" and body:
+            self.threads.pop(int(body[0]), None)
+            self.msgs.pop(int(body[0]), None)
+            self._deb.start()
+        elif member == "conversationLoaded" and body:
+            self.thread_changed.emit(int(body[0]))
+
+    async def open_thread(self, t, count=80):
+        await self._call("requestConversation", "xii", [t, 0, count])
+
+    async def reply(self, t, text):
+        await self._call("replyToConversation", "xsav", [t, text, []])
+
+    def thread_for(self, number):
+        k = num_key(number)
+        if not k:
+            return None
+        for t, m in self.threads.items():
+            if len(m["addresses"]) == 1 and num_key(m["addresses"][0]) == k:
+                return t
+        return None
+
+    def title(self, t):
+        m = self.threads.get(t)
+        if not m:
+            return ""
+        return ", ".join(self.app.name_for(a) or a for a in m["addresses"]) or "Nieznany"
+
+    def sorted_threads(self):
+        return sorted(self.threads.values(), key=lambda m: -m["date"])
+
+
+# ---------------------------------------------------------------- SMS: widok
+class BubbleDelegate(QStyledItemDelegate):
+    PAD = 10
+
+    def __init__(self, view):
+        super().__init__(view)
+        self.view = view
+
+    def _maxw(self):
+        return max(160, int(self.view.viewport().width() * 0.75)) - 2 * self.PAD
+
+    def _metrics(self, option, index):
+        fm = QFontMetrics(option.font)
+        f2 = QFont(option.font)
+        f2.setPointSizeF(option.font.pointSizeF() * 0.8)
+        fm2 = QFontMetrics(f2)
+        text = index.data(ROLE_SUB) or ""
+        br = fm.boundingRect(QRect(0, 0, self._maxw(), 100000), Qt.TextWordWrap, text)
+        return fm, f2, fm2, br, text
+
+    def sizeHint(self, option, index):
+        w = self.view.viewport().width()
+        if index.data(ROLE_FLAG) == "day":
+            return QSize(w, 34)
+        fm, f2, fm2, br, _ = self._metrics(option, index)
+        return QSize(w, br.height() + fm2.height() + 2 * self.PAD + 10)
+
+    def paint(self, p, option, index):
+        p.save()
+        p.setRenderHint(QPainter.Antialiasing)
+        r = option.rect
+        flag = index.data(ROLE_FLAG) or ""
+        if flag == "day":
+            f = QFont(option.font)
+            f.setPointSizeF(option.font.pointSizeF() * 0.85)
+            p.setFont(f)
+            p.setPen(QColor(C["muted"]))
+            p.drawText(r, Qt.AlignCenter, index.data(ROLE_SUB) or "")
+            p.restore()
+            return
+        fm, f2, fm2, br, text = self._metrics(option, index)
+        when = index.data(ROLE_NAME) or ""
+        out = flag in ("out", "pending")
+        bw = max(br.width(), fm2.horizontalAdvance(when)) + 2 * self.PAD
+        bh = br.height() + fm2.height() + 2 * self.PAD
+        x = r.right() - bw - 10 if out else r.left() + 10
+        bubble = QRect(x, r.top() + 5, bw, bh)
+        p.setPen(Qt.NoPen)
+        p.setBrush(QColor(C["accent"] if out else C["surface2"]))
+        if flag == "pending":
+            p.setOpacity(0.6)
+        p.drawRoundedRect(bubble, 14, 14)
+        p.setPen(QColor("white" if out else C["text"]))
+        p.setFont(option.font)
+        p.drawText(QRect(x + self.PAD, bubble.top() + self.PAD, br.width() + 1, br.height()),
+                   Qt.TextWordWrap, text)
+        p.setFont(f2)
+        p.setPen(QColor("#dbeefa" if out else C["muted"]))
+        p.drawText(QRect(x + self.PAD, bubble.bottom() - self.PAD - fm2.height() + 2, bw - 2 * self.PAD, fm2.height()),
+                   Qt.AlignRight | Qt.AlignVCenter, when)
+        p.restore()
+
+
+class MessagesPage(QWidget):
+    def __init__(self, app):
+        super().__init__()
+        self.app = app
+        self.thread = None
+        self.pending = {}  # thread -> [(tekst, ms)]
+        self.stack = QStackedWidget()
+        lay = QVBoxLayout(self)
+        lay.setContentsMargins(0, 0, 0, 0)
+        lay.addWidget(self.stack)
+
+        # lista wątków
+        lp = QWidget()
+        ll = QVBoxLayout(lp)
+        ll.setContentsMargins(0, 0, 0, 0)
+        ll.setSpacing(8)
+        self.search = QLineEdit()
+        self.search.setPlaceholderText("Szukaj w wiadomościach…")
+        self.search.setClearButtonEnabled(True)
+        self.search.addAction(svg_icon("search", C["muted"]), QLineEdit.LeadingPosition)
+        self.list = make_list()
+        self.list.setUniformItemSizes(True)
+        self.delegate = RowDelegate(self.list)
+        self.list.setItemDelegate(self.delegate)
+        self.empty = QLabel("Ładowanie wiadomości z telefonu…")
+        self.empty.setObjectName("muted")
+        self.empty.setAlignment(Qt.AlignCenter)
+        ll.addWidget(self.search)
+        ll.addWidget(self.list, 1)
+        ll.addWidget(self.empty)
+        self.stack.addWidget(lp)
+
+        # rozmowa
+        cp = QWidget()
+        cl = QVBoxLayout(cp)
+        cl.setContentsMargins(0, 0, 0, 0)
+        cl.setSpacing(8)
+        head = QHBoxLayout()
+        back = QPushButton("←")
+        back.setObjectName("ghost")
+        back.setStyleSheet("font-size: 16pt; padding: 2px 10px;")
+        back.clicked.connect(self.back)
+        self.c_avatar = QLabel()
+        self.c_name = QLabel()
+        self.c_name.setStyleSheet("font-weight: 600; font-size: 12pt;")
+        self.c_num = QLabel()
+        self.c_num.setObjectName("muted")
+        names = QVBoxLayout()
+        names.setSpacing(0)
+        names.addWidget(self.c_name)
+        names.addWidget(self.c_num)
+        self.c_call = QPushButton()
+        self.c_call.setObjectName("green")
+        self.c_call.setStyleSheet("border-radius: 18px; min-width: 36px; min-height: 36px; max-width: 36px; max-height: 36px; padding: 0;")
+        self.c_call.setIcon(svg_icon("call"))
+        self.c_call.setIconSize(QSize(18, 18))
+        self.c_call.setToolTip("Zadzwoń")
+        head.addWidget(back)
+        head.addWidget(self.c_avatar)
+        head.addSpacing(6)
+        head.addLayout(names, 1)
+        head.addWidget(self.c_call)
+        cl.addLayout(head)
+        cl.addWidget(sep())
+        self.bubbles = QListWidget()
+        self.bubbles.setObjectName("bubbles")
+        self.bubbles.setVerticalScrollMode(QListWidget.ScrollPerPixel)
+        self.bubbles.setResizeMode(QListWidget.Adjust)
+        self.bubbles.setSelectionMode(QListWidget.NoSelection)
+        self.bubbles.setFocusPolicy(Qt.NoFocus)
+        self.bubbles.setItemDelegate(BubbleDelegate(self.bubbles))
+        cl.addWidget(self.bubbles, 1)
+        inp = QHBoxLayout()
+        self.input = QPlainTextEdit()
+        self.input.setPlaceholderText("Napisz SMS…  (Enter wysyła, Shift+Enter nowa linia)")
+        self.input.setFixedHeight(64)
+        self.input.installEventFilter(self)
+        self.send = QPushButton()
+        self.send.setObjectName("accent")
+        self.send.setStyleSheet("border-radius: 22px; min-width: 44px; min-height: 44px; max-width: 44px; max-height: 44px; padding: 0;")
+        self.send.setIcon(svg_icon("send"))
+        self.send.setIconSize(QSize(20, 20))
+        self.send.setToolTip("Wyślij")
+        inp.addWidget(self.input, 1)
+        inp.addWidget(self.send, 0, Qt.AlignBottom)
+        cl.addLayout(inp)
+        self.stack.addWidget(cp)
+
+        self.search.textChanged.connect(self.fill)
+        self.list.itemActivated.connect(self._clicked)
+        self.list.itemClicked.connect(self._clicked)
+        self.delegate.callClicked.connect(lambda n, _: app.dial(n))
+        self.delegate.smsClicked.connect(lambda n, name: app.open_sms(n, name))
+        self.send.clicked.connect(self.do_send)
+        self.c_call.clicked.connect(lambda: self.thread is not None and self._number() and app.dial(self._number()))
+        app.sms.changed.connect(self.on_changed)
+        self._rt = QTimer(self)
+        self._rt.setSingleShot(True)
+        self._rt.setInterval(120)
+        self._rt.timeout.connect(self.render_thread)
+        app.sms.thread_changed.connect(lambda t: t == self.thread and self._rt.start())
+
+    # --- lista
+    def _clicked(self, it):
+        if getattr(self.delegate, "_ate", False):
+            self.delegate._ate = False
+            return
+        self.open_thread(it.data(ROLE_FLAG + 1))
+
+    def activate(self):
+        if not self.app.sms.threads:
+            asyncio.ensure_future(self.app.sms.load())
+        self.fill()
+        if self.stack.currentIndex() == 0:
+            self.search.setFocus()
+
+    def on_changed(self):
+        if self.isVisible() and self.stack.currentIndex() == 0:
+            self.fill()
+
+    def fill(self, *_):
+        q = fold(self.search.text().strip())
+        self.list.clear()
+        n = 0
+        for m in self.app.sms.sorted_threads():
+            title = self.app.sms.title(m["thread"])
+            text = msg_text(m).replace("\n", " ")
+            if q and q not in fold(title) and q not in fold(text):
+                continue
+            prefix = "Ty: " if m["type"] == 2 else ""
+            it = QListWidgetItem()
+            it.setData(ROLE_NAME, title)
+            it.setData(ROLE_NUM, m["addresses"][0] if m["addresses"] else "")
+            it.setData(ROLE_KEY, num_key(m["addresses"][0]) if m["addresses"] else title)
+            it.setData(ROLE_SUB, f"{fmt_when(m['date'])} · {prefix}{text}")
+            it.setData(ROLE_FLAG, "unread" if (m["type"] == 1 and not m["read"]) else "")
+            it.setData(ROLE_FLAG + 1, m["thread"])
+            self.list.addItem(it)
+            n += 1
+            if n >= 400:
+                break
+        self.empty.setVisible(n == 0)
+        if n == 0:
+            self.empty.setText("Ładowanie wiadomości z telefonu…" if not self.app.sms.threads and not q
+                               else "Nic nie znaleziono.")
+
+    # --- rozmowa
+    def _number(self):
+        m = self.app.sms.threads.get(self.thread)
+        return m["addresses"][0] if m and m["addresses"] else ""
+
+    def in_chat(self):
+        return self.stack.currentIndex() == 1
+
+    def back(self):
+        self.thread = None
+        self.stack.setCurrentIndex(0)
+        self.fill()
+        self.search.setFocus()
+
+    def open_thread(self, t):
+        if t is None or (t == self.thread and self.in_chat()):
+            return
+        self.thread = t
+        title = self.app.sms.title(t)
+        num = self._number()
+        self.c_name.setText(title)
+        self.c_num.setText(num if title != num else "")
+        self.c_num.setVisible(title != num)
+        self.c_avatar.setPixmap(avatar_pixmap(title, num_key(num) or title, 36))
+        self.stack.setCurrentIndex(1)
+        self.render_thread()
+        self.input.setFocus()
+
+        async def go():
+            try:
+                await self.app.sms.open_thread(t)
+            except Exception as e:  # noqa: BLE001
+                self.app.notify("PhoneLink – SMS", str(e), error=True)
+        asyncio.ensure_future(go())
+
+    def render_thread(self):
+        if self.thread is None:
+            return
+        msgs = sorted(self.app.sms.msgs.get(self.thread, {}).values(), key=lambda m: m["date"])
+        pend = self.pending.get(self.thread, [])
+        pend[:] = [(txt, ts) for txt, ts in pend
+                   if not any(m["type"] == 2 and m["body"].strip() == txt and m["date"] >= ts - 60000 for m in msgs)]
+        sb = self.bubbles.verticalScrollBar()
+        at_bottom = sb.value() >= sb.maximum() - 30
+        self.bubbles.clear()
+        last_day = None
+        for m in msgs:
+            day = time.strftime("%Y%m%d", time.localtime(m["date"] / 1000))
+            if day != last_day:
+                last_day = day
+                t = time.localtime(m["date"] / 1000)
+                now = time.localtime()
+                if t[:3] == now[:3]:
+                    label = "Dzisiaj"
+                elif time.strftime("%Y%m%d", time.localtime(time.time() - 86400)) == day:
+                    label = "Wczoraj"
+                else:
+                    label = time.strftime("%d.%m.%Y", t)
+                it = QListWidgetItem()
+                it.setData(ROLE_FLAG, "day")
+                it.setData(ROLE_SUB, label)
+                self.bubbles.addItem(it)
+            it = QListWidgetItem()
+            it.setData(ROLE_FLAG, "out" if m["type"] == 2 else "in")
+            it.setData(ROLE_SUB, msg_text(m))
+            it.setData(ROLE_NAME, time.strftime("%H:%M", time.localtime(m["date"] / 1000)))
+            self.bubbles.addItem(it)
+        for txt, ts in pend:
+            it = QListWidgetItem()
+            it.setData(ROLE_FLAG, "pending")
+            it.setData(ROLE_SUB, txt)
+            it.setData(ROLE_NAME, "Wysyłanie…")
+            self.bubbles.addItem(it)
+        if at_bottom or not msgs:
+            QTimer.singleShot(0, self.bubbles.scrollToBottom)
+
+    def eventFilter(self, obj, e):
+        if obj is self.input and e.type() == QEvent.KeyPress and e.key() in (Qt.Key_Return, Qt.Key_Enter) \
+                and not e.modifiers() & Qt.ShiftModifier:
+            self.do_send()
+            return True
+        return super().eventFilter(obj, e)
+
+    def do_send(self):
+        txt = self.input.toPlainText().strip()
+        t = self.thread
+        if not txt or t is None:
+            return
+        self.input.clear()
+        self.pending.setdefault(t, []).append((txt, int(time.time() * 1000)))
+        self.render_thread()
+        self.bubbles.scrollToBottom()
+
+        async def go():
+            try:
+                await self.app.sms.reply(t, txt)
+            except Exception as e:  # noqa: BLE001
+                self.pending[t] = [x for x in self.pending.get(t, []) if x[0] != txt]
+                self.render_thread()
+                self.app.notify("Nie udało się wysłać SMS", str(e), error=True)
+        asyncio.ensure_future(go())
 
 
 # ---------------------------------------------------------------- okno rozmowy
@@ -1286,6 +1741,8 @@ class App:
         self.call_notifs = {}  # id powiadomienia -> ścieżka połączenia
         self.phone_status = {}
         self.missed = 0
+        self.sms_notifs = {}  # id powiadomienia -> wątek
+        self.sms = SmsStore(self)
         self.reload_contacts()
 
         self.main = MainWindow(self)
@@ -1305,6 +1762,8 @@ class App:
         self.tel.ended.connect(self.on_ended)
         self.tel.error.connect(lambda e: self.notify("PhoneLink – błąd", e, error=True))
         self.tel.notif.connect(self.on_notif)
+        self.tel.sms.connect(self.sms.on_signal)
+        self.sms.incoming.connect(self.on_sms)
 
         self.server = QLocalServer()
         QLocalServer.removeServer(SOCKET_NAME)
@@ -1333,6 +1792,7 @@ class App:
                 if not (d.get("isReachable") and d["isReachable"].value):
                     continue
                 st["name"] = d["name"].value if "name" in d else ""
+                self.sms.set_device(f"{base}/{dev}")
                 for sub in ("battery", "connectivity_report"):
                     path = f"{base}/{dev}/{sub}"
                     try:
@@ -1431,6 +1891,7 @@ class App:
             recent.addAction("Brak połączeń").setEnabled(False)
         m.addSeparator()
         m.addAction(svg_icon("search", C["muted"]), "Kontakty", lambda: self.open_main(0))
+        m.addAction(svg_icon("sms", C["muted"]), "Wiadomości", lambda: self.open_main(3))
         m.addAction("Historia", lambda: self.open_main(1))
         m.addAction(svg_icon("dialpad", C["muted"]), "Klawiatura", lambda: self.open_main(2))
         m.addSeparator()
@@ -1477,9 +1938,17 @@ class App:
         if number:
             self.tel.run(self.tel.dial(number))
 
+    def open_thread(self, t):
+        self.open_main(3)
+        self.main.messages.open_thread(t)
+
     def open_sms(self, number, name=""):
         number = clean_number(number)
         if not number:
+            return
+        t = self.sms.thread_for(number)
+        if t is not None:
+            self.open_thread(t)
             return
         d = SmsDialog(self, number, name or self.name_for(number))
         d.show()
@@ -1544,7 +2013,51 @@ class App:
         except Exception:
             pass
 
+    def on_sms(self, m):
+        who = ", ".join(self.name_for(a) or a for a in m["addresses"]) or "Nieznany"
+        main = self.main
+        if main.isVisible() and main.isActiveWindow() and main.stack.currentIndex() == 3 \
+                and main.messages.thread == m["thread"]:
+            return
+        asyncio.ensure_future(self._notify_sms(m["thread"], who, msg_text(m)))
+
+    async def _notify_sms(self, t, who, text):
+        try:
+            nid = (await self.tel.call(
+                "org.freedesktop.Notifications", "/org/freedesktop/Notifications",
+                "org.freedesktop.Notifications", "Notify", "susssasa{sv}i",
+                ["PhoneLink", 0, "mail-message-new", who, text,
+                 ["default", "Otwórz", "inline-reply", "Odpowiedz"],
+                 {"desktop-entry": Variant("s", "phonelink"),
+                  "x-kde-display-appname": Variant("s", "PhoneLink"),
+                  "x-kde-reply-placeholder-text": Variant("s", "Odpowiedz…"),
+                  "x-kde-reply-submit-button-text": Variant("s", "Wyślij"),
+                  "category": Variant("s", "im.received")}, -1]))[0]
+            self.sms_notifs[nid] = t
+        except Exception:
+            self.notify(who, text)
+
     def on_notif(self, member, body):
+        if body and body[0] in self.sms_notifs:
+            nid = body[0]
+            t = self.sms_notifs[nid]
+            if member == "NotificationClosed":
+                self.sms_notifs.pop(nid, None)
+            elif member == "NotificationReplied" and len(body) > 1 and str(body[1]).strip():
+                self.sms_notifs.pop(nid, None)
+                txt = str(body[1]).strip()
+
+                async def go():
+                    try:
+                        await self.sms.reply(t, txt)
+                    except Exception as e:  # noqa: BLE001
+                        self.notify("Nie udało się wysłać SMS", str(e), error=True)
+                asyncio.ensure_future(go())
+            elif member == "ActionInvoked":
+                self.sms_notifs.pop(nid, None)
+                self.open_thread(t)
+                asyncio.ensure_future(self._close_notif(nid))
+            return
         if not body or body[0] not in self.call_notifs:
             return
         nid = body[0]
