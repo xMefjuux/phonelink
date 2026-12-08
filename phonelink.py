@@ -45,6 +45,7 @@ CALL_IF = "org.pipewire.Telephony.Call1"
 OM_IF = "org.freedesktop.DBus.ObjectManager"
 RUNNER_NAME = "org.kde.phonelink"
 SOCKET_NAME = f"phonelink-{os.getuid()}"
+DEMO = False
 VCARD_DIR = Path.home() / ".local/share/kpeoplevcard"
 DATA_DIR = Path.home() / ".local/share/phonelink"
 HISTORY_FILE = DATA_DIR / "history.json"
@@ -437,6 +438,9 @@ class Telephony(QObject):
         if not ags:
             self.phone_name = ""
 
+        self._update(ags, calls)
+
+    def _update(self, ags, calls):
         new_incoming = []
         for p, props in calls.items():
             st = props.get("State")
@@ -754,6 +758,7 @@ def make_list():
     lst.setMouseTracking(True)
     lst.setVerticalScrollMode(QListWidget.ScrollPerPixel)
     lst.setUniformItemSizes(True)
+    lst.setHorizontalScrollBarPolicy(Qt.ScrollBarAlwaysOff)
     return lst
 
 
@@ -1361,6 +1366,7 @@ class MessagesPage(QWidget):
         self.bubbles.setObjectName("bubbles")
         self.bubbles.setVerticalScrollMode(QListWidget.ScrollPerPixel)
         self.bubbles.setResizeMode(QListWidget.Adjust)
+        self.bubbles.setHorizontalScrollBarPolicy(Qt.ScrollBarAlwaysOff)
         self.bubbles.setSelectionMode(QListWidget.NoSelection)
         self.bubbles.setFocusPolicy(Qt.NoFocus)
         self.bubbles.setItemDelegate(BubbleDelegate(self.bubbles))
@@ -1885,8 +1891,9 @@ class PairDialog(QDialog):
         lay.setSpacing(10)
         info = QLabel(
             "<b>Jednorazowo na telefonie:</b><br>"
-            "1. Ustawienia → Informacje o telefonie → Informacje o oprogramowaniu → "
-            "stuknij 7× „Numer wersji” (włączy się Opcje programisty).<br>"
+            "1. Ustawienia → Informacje o telefonie (u części producentów dalej: Wersja albo "
+            "Informacje o oprogramowaniu) → stuknij 7× „Numer wersji” lub „Numer kompilacji” "
+            "(włączy się Opcje programisty).<br>"
             "2. Opcje programisty → <b>Debugowanie bezprzewodowe</b> → włącz.<br>"
             "3. Stuknij „Paruj urządzenie za pomocą kodu parowania” i przepisz poniżej "
             "adres IP:port oraz kod.<br>"
@@ -1946,7 +1953,7 @@ class PairDialog(QDialog):
 class App:
     def __init__(self, qapp):
         self.qapp = qapp
-        self.tel = Telephony()
+        self.tel = DemoTelephony() if DEMO else Telephony()
         self.history = History()
         self.contacts = []
         self.by_key = {}
@@ -1966,7 +1973,7 @@ class App:
         self._spin = QTimer()
         self._spin.setInterval(80)
         self._spin.timeout.connect(self._spin_tick)
-        self.sms = SmsStore(self)
+        self.sms = DemoSmsStore(self) if DEMO else SmsStore(self)
         self.reload_contacts()
 
         self.main = MainWindow(self)
@@ -2173,6 +2180,9 @@ class App:
 
     def mirror_screen(self):
         async def go():
+            if DEMO:
+                self.notify("Tryb demo", "Ekran telefonu działa tylko z prawdziwym telefonem.")
+                return
             if not shutil.which("scrcpy") or not shutil.which("adb"):
                 self.notify("Brakuje scrcpy",
                             "Zainstaluj w terminalu: sudo pacman -S scrcpy android-tools", error=True)
@@ -2269,7 +2279,14 @@ class App:
         m.addAction("Historia", lambda: self.open_main(1))
         m.addAction(svg_icon("dialpad", C["muted"]), "Klawiatura", lambda: self.open_main(2))
         m.addSeparator()
+        if DEMO:
+            m.addAction("Demo: połączenie przychodzące (F5)", self.demo_call)
+            m.addAction("Demo: nowy SMS (F6)", self.sms.demo_incoming)
+            m.addSeparator()
         m.addAction("Zakończ", self.qapp.quit)
+
+    def demo_call(self):
+        self.tel.demo_incoming(dict(DEMO_PEOPLE)["Celina Wiśniewska"])
 
     def toggle_route(self):
         on_pc = self.tel.transport.get("State") == "active"
@@ -2554,7 +2571,248 @@ class App:
             self.dial(num)
 
 
+# ---------------------------------------------------------------- tryb demo
+DEMO_PEOPLE = [
+    ("Anna Kowalska", "+48 500 000 101"), ("Bartek Nowak", "+48 500 000 102"),
+    ("Celina Wiśniewska", "+48 500 000 103"), ("Dawid Wójcik", "+48 500 000 104"),
+    ("Ewa Kamińska", "+48 500 000 105"), ("Filip Lewandowski", "+48 500 000 106"),
+    ("Gosia Zielińska", "+48 500 000 107"), ("Hubert Szymański", "+48 500 000 108"),
+    ("Iza Woźniak", "+48 500 000 109"), ("Jan Dąbrowski", "+48 500 000 110"),
+    ("Kuba Kozłowski", "+48 500 000 111"), ("Mama", "+48 500 000 112"),
+    ("Tata", "+48 500 000 113"), ("Pizzeria Roma", "+48 22 000 01 14"),
+    ("Serwis rowerowy", "+48 22 000 01 15"), ("Przychodnia", "+48 22 000 01 16"),
+]
+
+
+def demo_contacts():
+    out = [{"name": n, "number": t, "key": num_key(t), "fold": fold(n), "has_name": True} for n, t in DEMO_PEOPLE]
+    out.sort(key=lambda c: fold(c["name"]))
+    return out
+
+
+def demo_photo(w, h):
+    from PySide6.QtCore import QPoint
+    from PySide6.QtGui import QLinearGradient, QPolygon
+    pm = QPixmap(w, h)
+    p = QPainter(pm)
+    p.setRenderHint(QPainter.Antialiasing)
+    g = QLinearGradient(0, 0, 0, h)
+    g.setColorAt(0, QColor("#f6a96b"))
+    g.setColorAt(1, QColor("#7b5ea7"))
+    p.fillRect(pm.rect(), g)
+    p.setPen(Qt.NoPen)
+    p.setBrush(QColor("#ffe08a"))
+    p.drawEllipse(int(w * .60), int(h * .16), int(w * .17), int(w * .17))
+    p.setBrush(QColor("#3c4f6b"))
+    p.drawPolygon(QPolygon([QPoint(0, h), QPoint(int(w * .33), int(h * .42)), QPoint(int(w * .72), h)]))
+    p.setBrush(QColor("#22324a"))
+    p.drawPolygon(QPolygon([QPoint(int(w * .38), h), QPoint(int(w * .74), int(h * .5)),
+                            QPoint(w, int(h * .78)), QPoint(w, h)]))
+    p.end()
+    return pm
+
+
+def pixmap_b64(pm):
+    from PySide6.QtCore import QBuffer, QByteArray, QIODevice
+    ba = QByteArray()
+    buf = QBuffer(ba)
+    buf.open(QIODevice.WriteOnly)
+    pm.save(buf, "JPG", 85)
+    return base64.b64encode(bytes(ba)).decode()
+
+
+async def demo_audio_state(addr):
+    sinks = [{"index": 1, "name": "demo.buds", "description": "Słuchawki Bluetooth"},
+             {"index": 2, "name": "demo.speakers", "description": "Głośniki laptopa"},
+             {"index": 3, "name": "demo.hdmi", "description": "Monitor HDMI"}]
+    sources = [{"index": 4, "name": "demo.mic", "description": "Mikrofon laptopa"},
+               {"index": 5, "name": "demo.webcam", "description": "Kamera internetowa"}]
+    return sinks, sources, [], [], ("demo.buds", "demo.mic")
+
+
+async def demo_noop(*_a, **_k):
+    await asyncio.sleep(0.3)
+
+
+class DemoTelephony(Telephony):
+    async def start(self):
+        self.ags = ["/demo/ag1"]
+        self.phone_name = "Pixel 8 Pro"
+        self.address = "00:11:22:33:44:55"
+        self.transport = {"State": "idle", "RejectSCO": False, "Codec": 2}
+        self._raw = {}
+        self._n = 0
+        self._apply()
+
+    async def refresh(self):
+        if hasattr(self, "_raw"):
+            self._apply()
+
+    def _apply(self):
+        calls = {p: dict(v) for p, v in self._raw.items()}
+        talking = any(c["State"] == "active" for c in calls.values())
+        self.transport["State"] = "active" if talking and not self.transport.get("RejectSCO") else "idle"
+        self._update(self.ags, calls)
+
+    def _new(self, number, state):
+        self._n += 1
+        path = f"/demo/ag1/call{self._n}"
+        self._raw[path] = {"LineIdentification": number, "Name": "", "State": state, "Multiparty": False}
+        return path
+
+    def _set(self, path, state):
+        if path in self._raw:
+            self._raw[path]["State"] = state
+            self._apply()
+
+    def demo_incoming(self, number):
+        self._new(number, "incoming")
+        self._apply()
+
+    async def dial(self, number):
+        path = self._new(number, "dialing")
+        self._apply()
+        QTimer.singleShot(1200, lambda: self._set(path, "alerting"))
+        QTimer.singleShot(3200, lambda: self._set(path, "active"))
+
+    async def answer(self, path):
+        self._set(path, "active")
+
+    async def hangup(self, path):
+        self._raw.pop(path, None)
+        self._apply()
+
+    async def hangup_all(self):
+        self._raw.clear()
+        self._apply()
+
+    async def tones(self, digits):
+        pass
+
+    async def set_reject_sco(self, on):
+        self.transport["RejectSCO"] = bool(on)
+        self._apply()
+
+    async def audio_to_phone(self):
+        await self.set_reject_sco(True)
+
+    async def audio_to_pc(self):
+        await self.set_reject_sco(False)
+
+    async def sync_contacts(self):
+        pass
+
+    async def connect_phone(self, prefer=""):
+        return self.phone_name
+
+    async def call(self, *args, **kwargs):
+        raise RuntimeError("tryb demo")
+
+
+class DemoSmsStore(SmsStore):
+    def set_device(self, path):
+        pass
+
+    def _msg(self, t, addr, body, ago_ms, typ, read=1, att=None, notify=False):
+        self._uid = getattr(self, "_uid", 0) + 1
+        self._add({"event": 1, "body": body, "addresses": [addr], "date": int(time.time() * 1000) - ago_ms,
+                   "type": typ, "read": read, "thread": t, "uid": self._uid, "sub": -1,
+                   "attachments": att or []}, notify=notify)
+
+    async def load(self):
+        if self.threads:
+            return
+        M, H, D = 60000, 3600000, 86400000
+        ppl = dict(DEMO_PEOPLE)
+        photo = [{"part": 1, "mime": "image/jpeg", "b64": pixmap_b64(demo_photo(360, 270)), "uid": "demo_photo.jpg"}]
+        a, b, mama, jan = ppl["Anna Kowalska"], ppl["Bartek Nowak"], ppl["Mama"], ppl["Jan Dąbrowski"]
+        self._msg(1, a, "Hej! Jak tam wyjazd w góry?", D + 3 * H, 2)
+        self._msg(1, a, "Bajka, zobacz jaki widok z rana", D + 2 * H, 1, att=photo)
+        self._msg(1, a, "Wow, zazdroszczę! Gdzie to dokładnie?", D + 2 * H - 4 * M, 2)
+        self._msg(1, a, "Dolina Pięciu Stawów, wyszliśmy o 5 rano 😄", D + H, 1)
+        self._msg(1, a, "To widzimy się w piątek na kolacji?", 25 * M, 1, read=0)
+        self._msg(2, b, "Gramy dziś wieczorem?", 3 * H, 1)
+        self._msg(2, b, "Jasne, o 20 jestem", 2 * H + 50 * M, 2)
+        self._msg(3, mama, "Zadzwoń jak będziesz mógł ❤️", 40 * M, 1, read=0)
+        self._msg(4, "InPost", "Twoja paczka czeka w Paczkomacie WAW01M. Kod odbioru: 000000.", 5 * H, 1)
+        self._msg(5, ppl["Pizzeria Roma"], "Zamówienie przyjęte, dostawa ok. 40 min. Smacznego!", D + 6 * H, 1)
+        self._msg(6, jan, "Wysłałem ci plik z prezentacją na maila", 2 * D, 1)
+        self._msg(6, jan, "Dzięki, zerknę po obiedzie", 2 * D - 30 * M, 2)
+        self.changed.emit()
+
+    async def open_thread(self, t, count=80):
+        self.thread_changed.emit(t)
+
+    async def reply(self, t, text):
+        await asyncio.sleep(0.6)
+        addr = self.threads[t]["addresses"][0]
+        self._msg(t, addr, text, 0, 2)
+        self.thread_changed.emit(t)
+        self.changed.emit()
+
+        def answer():
+            self._msg(t, addr, "Super, do zobaczenia! 👍", 0, 1, read=0, notify=True)
+            self.thread_changed.emit(t)
+            self.changed.emit()
+        QTimer.singleShot(2500, answer)
+
+    def demo_incoming(self):
+        b = dict(DEMO_PEOPLE)["Bartek Nowak"]
+        self._msg(2, b, "Wbijasz? Już czekamy na serwerze 🎮", 0, 1, read=0, notify=True)
+        self.thread_changed.emit(2)
+        self.changed.emit()
+
+    async def request_attachment(self, att):
+        path = DATA_DIR / "demo_photo.jpg"
+        demo_photo(1600, 1200).save(str(path), "JPG", 90)
+        await asyncio.sleep(0.4)
+        self.attachment.emit(str(path), att.get("uid", ""))
+
+
+def enable_demo():
+    global DEMO, DATA_DIR, HISTORY_FILE, STATE_FILE, SCRCPY_LOG, SOCKET_NAME
+    global load_contacts, audio_state, move_call_audio, set_mic_mute, send_sms
+    import tempfile
+    DEMO = True
+    DATA_DIR = Path(tempfile.mkdtemp(prefix="phonelink-demo-"))
+    HISTORY_FILE = DATA_DIR / "history.json"
+    STATE_FILE = DATA_DIR / "state.json"
+    SCRCPY_LOG = DATA_DIR / "scrcpy.log"
+    SOCKET_NAME = SOCKET_NAME + "-demo"
+    load_contacts = demo_contacts
+    audio_state = demo_audio_state
+    move_call_audio = demo_noop
+    set_mic_mute = demo_noop
+    send_sms = demo_noop
+
+
+def demo_setup(app):
+    from PySide6.QtGui import QKeySequence, QShortcut
+    now = int(time.time())
+    ppl = dict(DEMO_PEOPLE)
+    app.phone_status = {"name": "Pixel 8 Pro", "charge": 82, "ischarging": False,
+                        "cellularnetworkstrength": 4, "cellularnetworktype": "5G"}
+    app.history.items = [
+        {"number": ppl["Mama"], "dir": "in", "ts": now - 35 * 60, "missed": True, "duration": 0},
+        {"number": ppl["Anna Kowalska"], "dir": "out", "ts": now - 2 * 3600, "missed": False, "duration": 252},
+        {"number": ppl["Bartek Nowak"], "dir": "in", "ts": now - 5 * 3600, "missed": False, "duration": 723},
+        {"number": ppl["Pizzeria Roma"], "dir": "out", "ts": now - 30 * 3600, "missed": False, "duration": 80},
+        {"number": ppl["Przychodnia"], "dir": "out", "ts": now - 50 * 3600, "missed": False, "duration": 145},
+        {"number": "+48 22 000 09 99", "dir": "in", "ts": now - 52 * 3600, "missed": True, "duration": 0},
+        {"number": ppl["Jan Dąbrowski"], "dir": "in", "ts": now - 3 * 86400, "missed": False, "duration": 1312},
+    ]
+    app.missed = 1
+    for key, fn in (("F5", app.demo_call), ("F6", app.sms.demo_incoming)):
+        sc = QShortcut(QKeySequence(key), app.main)
+        sc.setContext(Qt.ApplicationShortcut)
+        sc.activated.connect(fn)
+        app._demo_keys = getattr(app, "_demo_keys", []) + [sc]
+    app.on_changed()
+
+
 def main():
+    if "--demo" in sys.argv:
+        enable_demo()
     cmd = ""
     for a in sys.argv[1:]:
         if re.match(r"^(tel|callto|sip|sms|smsto):", a, re.I):
@@ -2585,6 +2843,12 @@ def main():
     asyncio.set_event_loop(loop)
 
     async def boot():
+        if DEMO:
+            await app.tel.start()
+            await app.sms.load()
+            demo_setup(app)
+            app.open_main(0)
+            return
         try:
             await app.tel.start()
             app.tel.bus.export("/runner", Runner(app))
