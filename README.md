@@ -2,6 +2,17 @@
 
 Dzwonienie, SMS-y i ekran telefonu z Androidem prosto z pulpitu KDE Plasma — jak Continuity na Macu albo Phone Link w Windowsie.
 
+<p align="center">
+  <img src="docs/kontakty.png" width="24%" alt="Kontakty">
+  <img src="docs/wiadomosci.png" width="24%" alt="Wiadomości">
+  <img src="docs/historia.png" width="24%" alt="Historia połączeń">
+  <img src="docs/klawiatura.png" width="24%" alt="Klawiatura">
+</p>
+<p align="center">
+  <img src="docs/tray.png" width="45%" alt="Menu w zasobniku systemowym">
+</p>
+<p align="center"><sub>Zrzuty z trybu demo (<code>phonelink.py --demo</code>) — dane są wymyślone.</sub></p>
+
 ## Co potrafi
 
 **Rozmowy** (Bluetooth HFP, moduł Telephony w PipeWire)
@@ -50,6 +61,12 @@ Opcjonalnie (Arch / CachyOS):
     sudo pacman -S --needed scrcpy android-tools
 
 Aktualizacja: `cd ~/phonelink && git pull && ./install.sh`
+
+## Tryb demo
+
+    ~/phonelink/venv/bin/python ~/phonelink/phonelink.py --demo
+
+Wymyślone kontakty, SMS-y i historia, F5 — połączenie przychodzące, F6 — nowy SMS.
 
 ## Gdzie co leży
 
