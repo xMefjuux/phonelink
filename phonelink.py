@@ -2049,9 +2049,21 @@ class App:
     def connect_phone(self):
         async def go():
             try:
-                name = await self.tel.connect_phone(self.state.get("last_address", ""))
-            except Exception as e:  # noqa: BLE001
-                self.notify("Nie udało się połączyć", str(e), error=True)
+                if await self.phone_bt_on():
+                    self.notify("PhoneLink", "Włączam Bluetooth w telefonie…")
+                    await asyncio.sleep(3)
+            except Exception:
+                pass
+            name, err = None, None
+            for _ in range(3):
+                try:
+                    name = await self.tel.connect_phone(self.state.get("last_address", ""))
+                    break
+                except Exception as e:  # noqa: BLE001
+                    err = e
+                    await asyncio.sleep(3)
+            if name is None:
+                self.notify("Nie udało się połączyć", str(err), error=True)
                 return
             self.notify("PhoneLink", f"Łączenie z {name}…")
             for _ in range(12):
@@ -2089,9 +2101,22 @@ class App:
             _, o2, _ = await run_cmd("adb", "connect", f"{ip}:5555")
             if "connected to" in o2 and "failed" not in o2 and "cannot" not in o2:
                 return f"{ip}:5555"
-        if len(devs) == 1:
-            return devs[0]
+        if devs:
+            return next((d for d in devs if re.fullmatch(r"\d+\.\d+\.\d+\.\d+:\d+", d)), devs[0])
         return None
+
+    async def phone_bt_on(self):
+        """Włącza Bluetooth w telefonie przez adb. Zwraca True, jeśli trzeba było go włączyć."""
+        if not shutil.which("adb"):
+            return False
+        serial = await self.adb_serial()
+        if not serial:
+            return False
+        _, out, _ = await run_cmd("adb", "-s", serial, "shell", "settings", "get", "global", "bluetooth_on")
+        if out.strip() == "1":
+            return False
+        _, out, err = await run_cmd("adb", "-s", serial, "shell", "cmd", "bluetooth_manager", "enable")
+        return "Success" in out + err
 
     def mirror_screen(self):
         async def go():
