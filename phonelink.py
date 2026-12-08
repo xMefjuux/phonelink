@@ -10,6 +10,8 @@ Wtyczka KRunnera: org.kde.phonelink /runner (org.kde.krunner1).
   phonelink.py --show       -> główne okno
 """
 import asyncio
+import base64
+import shutil
 import hashlib
 import json
 import os
@@ -25,8 +27,9 @@ import qasync
 from dbus_fast import BusType, Message, MessageType, Variant
 from dbus_fast.aio import MessageBus
 from dbus_fast.service import ServiceInterface, method
-from PySide6.QtCore import QEvent, QObject, QProcess, QRect, QSize, Qt, QTimer, Signal
-from PySide6.QtGui import QAction, QColor, QFont, QFontMetrics, QIcon, QPainter, QPen, QPixmap
+from PySide6.QtCore import QEvent, QObject, QProcess, QRect, QRectF, QSize, Qt, QTimer, QUrl, Signal
+from PySide6.QtGui import (QAction, QColor, QDesktopServices, QFont, QFontMetrics, QIcon, QPainter,
+                           QPainterPath, QPen, QPixmap)
 from PySide6.QtNetwork import QLocalServer, QLocalSocket
 from PySide6.QtWidgets import (
     QApplication, QButtonGroup, QDialog, QFrame, QGridLayout, QHBoxLayout,
@@ -48,6 +51,9 @@ HISTORY_FILE = DATA_DIR / "history.json"
 TRANSPORT_IF = "org.pipewire.Telephony.AudioGatewayTransport1"
 KDC = "org.kde.kdeconnect"
 CONV_IF = "org.kde.kdeconnect.device.conversations"
+HFP_AG_UUID = "0000111f-0000-1000-8000-00805f9b34fb"
+STATE_FILE = DATA_DIR / "state.json"
+SCRCPY_LOG = DATA_DIR / "scrcpy.log"
 
 STATE_PL = {
     "incoming": "Połączenie przychodzące",
@@ -512,6 +518,37 @@ class Telephony(QObject):
         if self.ags:
             await self.call(SERVICE, self.ags[0], AG_IF, "SendTones", "s", [digits])
 
+    async def find_phone_device(self, prefer=""):
+        objs = (await self.call("org.bluez", "/", OM_IF, "GetManagedObjects", bus=self.sysbus))[0]
+        cands = []
+        for path, ifs in objs.items():
+            d = ifs.get("org.bluez.Device1")
+            if not d or not (d.get("Paired") and d["Paired"].value):
+                continue
+            uuids = [u.lower() for u in (d["UUIDs"].value if "UUIDs" in d else [])]
+            if HFP_AG_UUID not in uuids:
+                continue
+            addr = d["Address"].value
+            name = (d.get("Alias") or d.get("Name") or d["Address"]).value
+            cands.append((addr.upper() != (prefer or "").upper(), path, addr, name))
+        cands.sort()
+        return cands[0][1:] if cands else None
+
+    async def connect_phone(self, prefer=""):
+        if not self.sysbus:
+            raise RuntimeError("Brak dostępu do Bluetooth (systemowy D-Bus)")
+        dev = await self.find_phone_device(prefer)
+        if not dev:
+            raise RuntimeError("Nie znaleziono sparowanego telefonu z profilem rozmów (HFP)")
+        path, addr, name = dev
+        try:
+            await self.call("org.bluez", path, "org.bluez.Device1", "ConnectProfile", "s",
+                            [HFP_AG_UUID], bus=self.sysbus)
+        except RuntimeError as e:
+            if "AlreadyConnected" not in str(e) and "InProgress" not in str(e):
+                await self.call("org.bluez", path, "org.bluez.Device1", "Connect", bus=self.sysbus)
+        return name
+
     async def sync_contacts(self):
         base = "/modules/kdeconnect/devices"
         try:
@@ -747,6 +784,19 @@ class MainWindow(QWidget):
         head.addWidget(t)
         head.addStretch(1)
         head.addWidget(self.pill)
+        self.btn_connect = QPushButton("Połącz")
+        self.btn_connect.setObjectName("accent")
+        self.btn_connect.setStyleSheet("padding: 4px 12px; border-radius: 11px;")
+        self.btn_connect.setToolTip("Połącz z telefonem przez Bluetooth")
+        self.btn_connect.clicked.connect(app.connect_phone)
+        self.btn_screen = QPushButton()
+        self.btn_screen.setObjectName("ghost")
+        self.btn_screen.setIcon(svg_icon("phone_dev", C["muted"]))
+        self.btn_screen.setIconSize(QSize(18, 18))
+        self.btn_screen.setToolTip("Pokaż ekran telefonu na komputerze")
+        self.btn_screen.clicked.connect(app.mirror_screen)
+        head.addWidget(self.btn_connect)
+        head.addWidget(self.btn_screen)
         root.addLayout(head)
 
         tabs = QHBoxLayout()
@@ -984,6 +1034,7 @@ class MainWindow(QWidget):
         else:
             self.pill.setText("● Brak telefonu (BT)")
             self.pill.setStyleSheet(f"color: {C['red_h']};")
+        self.btn_connect.setVisible(not tel.ags)
 
     def open_page(self, page=0, number=""):
         if page == 2:
@@ -1003,8 +1054,31 @@ def parse_msg(v):
     return {
         "event": val[0], "body": val[1] or "", "addresses": [a[0] for a in val[2]],
         "date": int(val[3]), "type": int(val[4]), "read": int(val[5]), "thread": int(val[6]),
-        "uid": int(val[7]), "sub": int(val[8]), "attachments": [{"mime": a[1]} for a in val[9]],
+        "uid": int(val[7]), "sub": int(val[8]), "attachments": [{"part": int(a[0]), "mime": a[1], "b64": a[2], "uid": a[3]} for a in val[9]],
     }
+
+
+_THUMBS = {}
+
+
+def thumb_pixmap(att):
+    key = att.get("uid") or str(att.get("part"))
+    if key not in _THUMBS:
+        pm = QPixmap()
+        try:
+            if att.get("b64"):
+                pm.loadFromData(base64.b64decode(att["b64"]))
+        except Exception:
+            pm = QPixmap()
+        _THUMBS[key] = None if pm.isNull() else pm
+    return _THUMBS[key]
+
+
+def media_attachment(m):
+    for a in m["attachments"]:
+        if a["mime"].startswith(("image/", "video/")):
+            return dict(a, thread=m["thread"])
+    return None
 
 
 def msg_text(m):
@@ -1029,6 +1103,7 @@ class SmsStore(QObject):
     changed = Signal()
     thread_changed = Signal(int)
     incoming = Signal(dict)
+    attachment = Signal(str, str)
 
     def __init__(self, app):
         super().__init__()
@@ -1095,6 +1170,11 @@ class SmsStore(QObject):
             self._deb.start()
         elif member == "conversationLoaded" and body:
             self.thread_changed.emit(int(body[0]))
+        elif member == "attachmentReceived" and len(body) >= 2:
+            self.attachment.emit(str(body[0]), str(body[1]))
+
+    async def request_attachment(self, att):
+        await self._call("requestAttachmentFile", "xs", [int(att["part"]), att["uid"]])
 
     async def open_thread(self, t, count=80):
         await self._call("requestConversation", "xii", [t, 0, count])
@@ -1124,6 +1204,8 @@ class SmsStore(QObject):
 # ---------------------------------------------------------------- SMS: widok
 class BubbleDelegate(QStyledItemDelegate):
     PAD = 10
+    IMG_W = 240
+    IMG_H = 260
 
     def __init__(self, view):
         super().__init__(view)
@@ -1138,19 +1220,27 @@ class BubbleDelegate(QStyledItemDelegate):
         f2.setPointSizeF(option.font.pointSizeF() * 0.8)
         fm2 = QFontMetrics(f2)
         text = index.data(ROLE_SUB) or ""
-        br = fm.boundingRect(QRect(0, 0, self._maxw(), 100000), Qt.TextWordWrap, text)
-        return fm, f2, fm2, br, text
+        br = fm.boundingRect(QRect(0, 0, self._maxw(), 100000), Qt.TextWordWrap, text) if text else QRect()
+        pm, isz = None, QSize(0, 0)
+        att = index.data(ROLE_KEY)
+        if isinstance(att, dict):
+            pm = thumb_pixmap(att)
+            if pm:
+                isz = pm.size().scaled(min(self.IMG_W, self._maxw()), self.IMG_H, Qt.KeepAspectRatio)
+        gap = 6 if (pm and text) else 0
+        return fm, f2, fm2, br, text, pm, isz, gap
 
     def sizeHint(self, option, index):
         w = self.view.viewport().width()
         if index.data(ROLE_FLAG) == "day":
             return QSize(w, 34)
-        fm, f2, fm2, br, _ = self._metrics(option, index)
-        return QSize(w, br.height() + fm2.height() + 2 * self.PAD + 10)
+        fm, f2, fm2, br, _, pm, isz, gap = self._metrics(option, index)
+        return QSize(w, isz.height() + gap + br.height() + fm2.height() + 2 * self.PAD + 10)
 
     def paint(self, p, option, index):
         p.save()
         p.setRenderHint(QPainter.Antialiasing)
+        p.setRenderHint(QPainter.SmoothPixmapTransform)
         r = option.rect
         flag = index.data(ROLE_FLAG) or ""
         if flag == "day":
@@ -1161,11 +1251,11 @@ class BubbleDelegate(QStyledItemDelegate):
             p.drawText(r, Qt.AlignCenter, index.data(ROLE_SUB) or "")
             p.restore()
             return
-        fm, f2, fm2, br, text = self._metrics(option, index)
+        fm, f2, fm2, br, text, pm, isz, gap = self._metrics(option, index)
         when = index.data(ROLE_NAME) or ""
         out = flag in ("out", "pending")
-        bw = max(br.width(), fm2.horizontalAdvance(when)) + 2 * self.PAD
-        bh = br.height() + fm2.height() + 2 * self.PAD
+        bw = max(br.width(), isz.width(), fm2.horizontalAdvance(when)) + 2 * self.PAD
+        bh = isz.height() + gap + br.height() + fm2.height() + 2 * self.PAD
         x = r.right() - bw - 10 if out else r.left() + 10
         bubble = QRect(x, r.top() + 5, bw, bh)
         p.setPen(Qt.NoPen)
@@ -1173,10 +1263,20 @@ class BubbleDelegate(QStyledItemDelegate):
         if flag == "pending":
             p.setOpacity(0.6)
         p.drawRoundedRect(bubble, 14, 14)
-        p.setPen(QColor("white" if out else C["text"]))
-        p.setFont(option.font)
-        p.drawText(QRect(x + self.PAD, bubble.top() + self.PAD, br.width() + 1, br.height()),
-                   Qt.TextWordWrap, text)
+        y = bubble.top() + self.PAD
+        if pm:
+            ir = QRect(x + self.PAD, y, isz.width(), isz.height())
+            path = QPainterPath()
+            path.addRoundedRect(QRectF(ir), 10, 10)
+            p.save()
+            p.setClipPath(path)
+            p.drawPixmap(ir, pm)
+            p.restore()
+            y += isz.height() + gap
+        if text:
+            p.setPen(QColor("white" if out else C["text"]))
+            p.setFont(option.font)
+            p.drawText(QRect(x + self.PAD, y, br.width() + 1, br.height()), Qt.TextWordWrap, text)
         p.setFont(f2)
         p.setPen(QColor("#dbeefa" if out else C["muted"]))
         p.drawText(QRect(x + self.PAD, bubble.bottom() - self.PAD - fm2.height() + 2, bw - 2 * self.PAD, fm2.height()),
@@ -1255,6 +1355,9 @@ class MessagesPage(QWidget):
         self.bubbles.setSelectionMode(QListWidget.NoSelection)
         self.bubbles.setFocusPolicy(Qt.NoFocus)
         self.bubbles.setItemDelegate(BubbleDelegate(self.bubbles))
+        self.bubbles.itemClicked.connect(self._bubble_clicked)
+        self._want = None
+        app.sms.attachment.connect(self._on_attachment)
         cl.addWidget(self.bubbles, 1)
         inp = QHBoxLayout()
         self.input = QPlainTextEdit()
@@ -1338,6 +1441,30 @@ class MessagesPage(QWidget):
     def in_chat(self):
         return self.stack.currentIndex() == 1
 
+    def _bubble_clicked(self, it):
+        att = it.data(ROLE_KEY)
+        if not isinstance(att, dict):
+            return
+        self._want = att.get("uid") or True
+        want = self._want
+
+        async def go():
+            try:
+                await self.app.sms.request_attachment(att)
+            except Exception as e:  # noqa: BLE001
+                self.app.notify("PhoneLink – zdjęcie", str(e), error=True)
+                return
+            await asyncio.sleep(25)
+            if self._want == want:
+                self._want = None
+                self.app.notify("PhoneLink – zdjęcie", "Telefon nie przesłał pliku. Spróbuj jeszcze raz.", error=True)
+        asyncio.ensure_future(go())
+
+    def _on_attachment(self, path, name):
+        if self._want and path:
+            self._want = None
+            QDesktopServices.openUrl(QUrl.fromLocalFile(path))
+
     def back(self):
         self.thread = None
         self.stack.setCurrentIndex(0)
@@ -1394,7 +1521,13 @@ class MessagesPage(QWidget):
                 self.bubbles.addItem(it)
             it = QListWidgetItem()
             it.setData(ROLE_FLAG, "out" if m["type"] == 2 else "in")
-            it.setData(ROLE_SUB, msg_text(m))
+            att = media_attachment(m)
+            if att and thumb_pixmap(att):
+                it.setData(ROLE_KEY, att)
+                it.setData(ROLE_SUB, m["body"].strip())
+                it.setToolTip("Kliknij, aby otworzyć w pełnym rozmiarze")
+            else:
+                it.setData(ROLE_SUB, msg_text(m))
             it.setData(ROLE_NAME, time.strftime("%H:%M", time.localtime(m["date"] / 1000)))
             self.bubbles.addItem(it)
         for txt, ts in pend:
@@ -1729,6 +1862,77 @@ class SmsDialog(QDialog):
         asyncio.ensure_future(go())
 
 
+# ---------------------------------------------------------------- ekran telefonu: parowanie adb
+class PairDialog(QDialog):
+    def __init__(self, app, ip):
+        super().__init__(None)
+        self.app = app
+        self.setObjectName("root")
+        self.setWindowTitle("Ekran telefonu – pierwsze połączenie")
+        self.setAttribute(Qt.WA_DeleteOnClose)
+        self.setMinimumWidth(460)
+        lay = QVBoxLayout(self)
+        lay.setContentsMargins(18, 18, 18, 18)
+        lay.setSpacing(10)
+        info = QLabel(
+            "<b>Jednorazowo na telefonie:</b><br>"
+            "1. Ustawienia → Informacje o telefonie → Informacje o oprogramowaniu → "
+            "stuknij 7× „Numer wersji” (włączy się Opcje programisty).<br>"
+            "2. Opcje programisty → <b>Debugowanie bezprzewodowe</b> → włącz.<br>"
+            "3. Stuknij „Paruj urządzenie za pomocą kodu parowania” i przepisz poniżej "
+            "adres IP:port oraz kod.<br>"
+            "Telefon i komputer muszą być w tej samej sieci Wi-Fi.")
+        info.setWordWrap(True)
+        info.setTextFormat(Qt.RichText)
+        lay.addWidget(info)
+        self.addr = QLineEdit(f"{ip}:" if ip else "")
+        self.addr.setPlaceholderText("Adres do parowania, np. 192.168.1.20:37099")
+        self.code = QLineEdit()
+        self.code.setPlaceholderText("Kod parowania (6 cyfr)")
+        self.conn = QLineEdit()
+        self.conn.setPlaceholderText("Adres IP i port z ekranu „Debugowanie bezprzewodowe” (opcjonalnie)")
+        for w in (self.addr, self.code, self.conn):
+            lay.addWidget(w)
+        self.status = QLabel("")
+        self.status.setObjectName("muted")
+        self.status.setWordWrap(True)
+        lay.addWidget(self.status)
+        row = QHBoxLayout()
+        cancel = QPushButton("Anuluj")
+        cancel.setObjectName("ghost")
+        cancel.clicked.connect(self.close)
+        self.ok = QPushButton("Sparuj i pokaż ekran")
+        self.ok.setObjectName("accent")
+        self.ok.clicked.connect(self.go)
+        row.addStretch(1)
+        row.addWidget(cancel)
+        row.addWidget(self.ok)
+        lay.addLayout(row)
+        QTimer.singleShot(0, lambda: (self.addr.setFocus(), self.addr.deselect(), self.addr.end(False)))
+
+    def go(self):
+        addr, code, conn = self.addr.text().strip(), self.code.text().strip(), self.conn.text().strip()
+        if not re.fullmatch(r"[\w.\-]+:\d+", addr) or not code:
+            self.status.setText("Podaj adres w formacie IP:port i kod z telefonu.")
+            return
+        self.ok.setEnabled(False)
+        self.status.setText("Parowanie…")
+
+        async def run():
+            rc, out, err = await run_cmd("adb", "pair", addr, code)
+            if "Successfully paired" not in out + err:
+                self.status.setText("Nie udało się sparować: " + ((err or out).strip()[-200:] or f"kod {rc}"))
+                self.ok.setEnabled(True)
+                return
+            if conn:
+                await run_cmd("adb", "connect", conn)
+            self.status.setText("Sparowano. Łączenie…")
+            await asyncio.sleep(2)
+            self.close()
+            self.app.mirror_screen()
+        asyncio.ensure_future(run())
+
+
 # ---------------------------------------------------------------- aplikacja
 class App:
     def __init__(self, qapp):
@@ -1742,6 +1946,11 @@ class App:
         self.phone_status = {}
         self.missed = 0
         self.sms_notifs = {}  # id powiadomienia -> wątek
+        try:
+            self.state = json.loads(STATE_FILE.read_text())
+        except Exception:
+            self.state = {}
+        self._pair = None
         self.sms = SmsStore(self)
         self.reload_contacts()
 
@@ -1792,6 +2001,7 @@ class App:
                 if not (d.get("isReachable") and d["isReachable"].value):
                     continue
                 st["name"] = d["name"].value if "name" in d else ""
+                st["ips"] = list(d["reachableAddresses"].value) if "reachableAddresses" in d else []
                 self.sms.set_device(f"{base}/{dev}")
                 for sub in ("battery", "connectivity_report"):
                     path = f"{base}/{dev}/{sub}"
@@ -1828,6 +2038,87 @@ class App:
         if long and not st:
             parts.append("brak danych z KDE Connect")
         return " · ".join(parts)
+
+    def save_state(self):
+        try:
+            DATA_DIR.mkdir(parents=True, exist_ok=True)
+            STATE_FILE.write_text(json.dumps(self.state, indent=1))
+        except OSError:
+            pass
+
+    def connect_phone(self):
+        async def go():
+            try:
+                name = await self.tel.connect_phone(self.state.get("last_address", ""))
+            except Exception as e:  # noqa: BLE001
+                self.notify("Nie udało się połączyć", str(e), error=True)
+                return
+            self.notify("PhoneLink", f"Łączenie z {name}…")
+            for _ in range(12):
+                await asyncio.sleep(1)
+                await self.tel.refresh()
+                if self.tel.ags:
+                    return
+            self.notify("Telefon nie odpowiada",
+                        "Sprawdź, czy Bluetooth w telefonie jest włączony i czy laptop ma zgodę na połączenia telefoniczne.",
+                        error=True)
+        asyncio.ensure_future(go())
+
+    def phone_ip(self):
+        for ip in self.phone_status.get("ips") or []:
+            if re.fullmatch(r"\d+\.\d+\.\d+\.\d+", ip):
+                return ip
+        return ""
+
+    async def adb_serial(self):
+        ip = self.phone_ip()
+        _, out, _ = await run_cmd("adb", "devices")
+        devs = [l.split()[0] for l in out.splitlines()[1:] if l.strip().endswith("device")]
+        for d in devs:
+            if ip and d.startswith(ip + ":"):
+                return d
+        _, out, _ = await run_cmd("adb", "mdns", "services")
+        for line in out.splitlines():
+            if "_adb-tls-connect" in line and line.split():
+                target = line.split()[-1]
+                if not ip or target.startswith(ip + ":"):
+                    _, o2, e2 = await run_cmd("adb", "connect", target)
+                    if "connected to" in o2 and "failed" not in o2 and "cannot" not in o2:
+                        return target
+        if ip:
+            _, o2, _ = await run_cmd("adb", "connect", f"{ip}:5555")
+            if "connected to" in o2 and "failed" not in o2 and "cannot" not in o2:
+                return f"{ip}:5555"
+        if len(devs) == 1:
+            return devs[0]
+        return None
+
+    def mirror_screen(self):
+        async def go():
+            if not shutil.which("scrcpy") or not shutil.which("adb"):
+                self.notify("Brakuje scrcpy",
+                            "Zainstaluj w terminalu: sudo pacman -S scrcpy android-tools", error=True)
+                return
+            serial = await self.adb_serial()
+            if not serial:
+                self._pair = PairDialog(self, self.phone_ip())
+                self._pair.show()
+                self._pair.raise_()
+                self._pair.activateWindow()
+                return
+            name = self.tel.phone_name or self.phone_status.get("name") or "Telefon"
+            DATA_DIR.mkdir(parents=True, exist_ok=True)
+            with open(SCRCPY_LOG, "w") as log:
+                proc = await asyncio.create_subprocess_exec(
+                    "scrcpy", "-s", serial, "--window-title", name, "--no-audio", "--stay-awake",
+                    stdout=log, stderr=log, start_new_session=True)
+            try:
+                await asyncio.wait_for(proc.wait(), 4)
+                tail = SCRCPY_LOG.read_text(errors="replace").strip().splitlines()[-3:]
+                self.notify("Ekran telefonu się nie uruchomił", "\n".join(tail) or f"kod {proc.returncode}", error=True)
+            except asyncio.TimeoutError:
+                pass
+        asyncio.ensure_future(go())
 
     def clear_missed(self):
         if self.missed:
@@ -1869,6 +2160,8 @@ class App:
         m.clear()
         head = m.addAction(svg_icon("phone_dev", C["muted"]), self.status_text(long=True))
         head.setEnabled(False)
+        if not self.tel.ags:
+            m.addAction(svg_icon("call", C["accent"]), "Połącz z telefonem", self.connect_phone)
         m.addSeparator()
         if self.tel.calls:
             def show_call():
@@ -1892,6 +2185,7 @@ class App:
         m.addSeparator()
         m.addAction(svg_icon("search", C["muted"]), "Kontakty", lambda: self.open_main(0))
         m.addAction(svg_icon("sms", C["muted"]), "Wiadomości", lambda: self.open_main(3))
+        m.addAction(svg_icon("phone_dev", C["muted"]), "Ekran telefonu", self.mirror_screen)
         m.addAction("Historia", lambda: self.open_main(1))
         m.addAction(svg_icon("dialpad", C["muted"]), "Klawiatura", lambda: self.open_main(2))
         m.addSeparator()
@@ -1971,6 +2265,9 @@ class App:
             tip += f"\nNieodebrane: {self.missed}"
         self.tray.setToolTip("PhoneLink\n" + tip)
         self.tray.setIcon(self.tray_icon())
+        if self.tel.address and self.state.get("last_address") != self.tel.address:
+            self.state["last_address"] = self.tel.address
+            self.save_state()
         if not self.tel.calls and self.tel.transport.get("RejectSCO"):
             self.tel.run(self.tel.set_reject_sco(False))
         if not self.tel.calls and self.muted:
